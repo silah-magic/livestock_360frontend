@@ -9,112 +9,187 @@ export interface MarketListing {
   listed_date: string;
   status: 'ACTIVE' | 'SOLD' | 'WITHDRAWN';
   views: number;
-  // additional from serializer
   seller_name?: string;
-  animal_details?: any; // optionally include animal data
+  seller_phone?: string;
+  animal_image?: string | null;
+  animal_details?: {
+    id: number;
+    tag_id: string;
+    species: string;
+    breed?: string;
+    colour?: string;
+    image: string | null;
+  };
 }
 
 export interface Transaction {
   id: number;
-  listing: number;
+  listing: number | null;
+  transport_request?: number | null;
+  vet_request?: number | null;
   buyer: number;
   seller: number;
   amount: number;
+  transaction_type?: string;
   transaction_date: string;
   mpesa_receipt: string;
   is_completed: boolean;
-  // optional expanded fields
   buyer_name?: string;
   seller_name?: string;
   listing_details?: MarketListing;
+  origin_name?: string;
+  destination_name?: string;
+}
+
+interface SellerLocation {
+  lat: number;
+  lng: number;
+  seller_name: string;
+  seller_phone: string;
+  location_name?: string;
 }
 
 interface MarketplaceState {
-  listings: MarketListing[];
-  myListings: MarketListing[];
-  transactions: Transaction[];
-  loading: boolean;
-  error: string | null;
+  allListings:    MarketListing[];
+  myListings:     MarketListing[];
+  transactions:   Transaction[];
+  sellerLocations: Record<number, SellerLocation>; // keyed by listing id
+  loading:        boolean;
+  purchasing:     number | null;  // listing id being purchased
+  error:          string | null;
+  purchaseError:  string | null;
+  purchaseResult: Record<number, string>; // listing id → result message
 }
 
 const initialState: MarketplaceState = {
-  listings: [],
-  myListings: [],
-  transactions: [],
-  loading: false,
-  error: null,
+  allListings: [], myListings: [], transactions: [],
+  sellerLocations: {},
+  loading: false, purchasing: null,
+  error: null, purchaseError: null, purchaseResult: {},
 };
 
-// Fetch all active listings (for browsing)
-export const fetchAllListings = createAsyncThunk('marketplace/fetchAll', async () => {
-  const response = await api.get('/market-listings/');
-  return response.data;
-});
-
-// Fetch listings for the current user (as seller)
-export const fetchMyListings = createAsyncThunk('marketplace/fetchMy', async () => {
-  const response = await api.get('/market-listings/?my=true'); // we need to implement filter in backend? Actually we can filter on frontend or backend.
-  // But our viewset currently filters by seller automatically because we set get_queryset to filter by request.user. So /market-listings/ already returns only the current user's listings. For all listings, we need an additional endpoint or remove filter.
-  // To get all active listings, we might need to add a different endpoint or modify viewset to allow unauthenticated or separate. For now, we'll use same endpoint but we need all listings for browsing. Let's adjust: we'll create a separate view for public listings later. Simpler: use the same endpoint but with a query parameter. We'll implement on backend later. For now, let's assume we'll have an endpoint that returns all active listings. But we can also create a separate slice for all listings.
-  return response.data;
-});
-
-// Actually, to keep things simple, we'll create two thunks:
-// - fetchAllListings: gets all listings (maybe we need to add a permission class in backend that allows anyone to view active listings)
-// - fetchMyListings: gets user's own listings (already done by viewset)
-
-// We'll implement fetchAllListings using the same endpoint but with a query param? Let's do a quick backend change later if needed. For now, we can use the same endpoint but since it filters by seller, we can't see others. So we need to modify backend to have a separate endpoint or a different permission.
-// For the sake of this phase, we'll assume the backend is set up to have an endpoint /api/market-listings/all/ or we adjust the viewset. But we'll continue building frontend assuming such endpoints exist.
-
-// I'll provide code that expects /api/market-listings/ to return all active listings (for buyers) and /api/my-listings/ to return seller's listings. But since we already have a viewset that filters by seller, we can create a new viewset for public listings. To avoid complexity, we'll use the same endpoint but we'll modify backend later. For now, we'll write the slice as if we have separate endpoints.
-
-// Let's create two thunks with different URLs:
-
-
-
-
-export const createListing = createAsyncThunk(
-  'marketplace/create',
-  async (data: { animal: number; asking_price: number }) => {
-    const response = await api.post('/market-listings/', data);
-    return response.data;
+export const fetchAllListings = createAsyncThunk(
+  'marketplace/fetchAll',
+  async (_, { rejectWithValue }) => {
+    try {
+      const r = await api.get('/market-listings/public/');
+      return r.data;
+    } catch (err: any) {
+      return rejectWithValue(err.response?.data?.detail || 'Failed to fetch listings');
+    }
   }
 );
 
-export const fetchTransactions = createAsyncThunk('marketplace/fetchTransactions', async () => {
-  const response = await api.get('/transactions/');
-  return response.data;
-});
+export const fetchMyListings = createAsyncThunk(
+  'marketplace/fetchMy',
+  async () => {
+    const r = await api.get('/market-listings/');
+    return r.data;
+  }
+);
+
+export const createListing = createAsyncThunk(
+  'marketplace/create',
+  async (data: { animal: number; asking_price: number }, { rejectWithValue }) => {
+    try {
+      const r = await api.post('/market-listings/', data);
+      return r.data;
+    } catch (err: any) {
+      const d   = err.response?.data;
+      const msg = d?.detail || d?.error ||
+        (typeof d === 'object' ? Object.values(d).flat().join(' ') : null) ||
+        'Failed to create listing';
+      return rejectWithValue(msg);
+    }
+  }
+);
+
+export const fetchTransactions = createAsyncThunk(
+  'marketplace/fetchTransactions',
+  async () => {
+    const r = await api.get('/transactions/');
+    return r.data;
+  }
+);
+
+// ✅ NEW: Get seller's GPS location for a listing (shown immediately on Buy click)
+export const fetchSellerLocation = createAsyncThunk(
+  'marketplace/sellerLocation',
+  async (listingId: number, { rejectWithValue }) => {
+    try {
+      const r = await api.get(`/market-listings/${listingId}/seller-location/`);
+      return { listingId, location: r.data };
+    } catch {
+      return rejectWithValue('Seller location not available');
+    }
+  }
+);
+
+// ✅ NEW: Initiate M-Pesa STK push for marketplace purchase
+export const initiateMarketplacePurchase = createAsyncThunk(
+  'marketplace/initiatePurchase',
+  async (listingId: number, { rejectWithValue }) => {
+    try {
+      const r = await api.post('/mpesa/stk/', { listing_id: listingId });
+      return { listingId, data: r.data };
+    } catch (err: any) {
+      const d   = err.response?.data;
+      const msg = d?.error || d?.detail || 'Payment initiation failed. Try again.';
+      return rejectWithValue({ listingId, message: msg });
+    }
+  }
+);
 
 const marketplaceSlice = createSlice({
   name: 'marketplace',
   initialState,
-  reducers: {},
+  reducers: {
+    clearPurchaseResult: (state, action) => {
+      delete state.purchaseResult[action.payload];
+    },
+    // ✅ Remove listing from allListings when sold (optimistic update)
+    removeListingById: (state, action) => {
+      state.allListings = state.allListings.filter(l => l.id !== action.payload);
+    },
+  },
   extraReducers: (builder) => {
     builder
-      .addCase(fetchAllListings.pending, (state) => {
-        state.loading = true;
-        state.error = null;
+      .addCase(fetchAllListings.pending,   s => { s.loading = true; s.error = null; })
+      .addCase(fetchAllListings.fulfilled, (s, a) => {
+        s.loading = false;
+        const d = a.payload;
+        s.allListings = Array.isArray(d) ? d : d?.results || [];
       })
-      .addCase(fetchAllListings.fulfilled, (state, action) => {
-        state.loading = false;
-        state.listings = action.payload;
+      .addCase(fetchAllListings.rejected,  (s, a) => { s.loading = false; s.error = a.payload as string; })
+
+      .addCase(fetchMyListings.fulfilled, (s, a) => { s.myListings = a.payload; })
+      .addCase(createListing.fulfilled,   (s, a) => { s.myListings.push(a.payload); })
+      .addCase(fetchTransactions.fulfilled, (s, a) => { s.transactions = a.payload; })
+
+      // Seller location
+      .addCase(fetchSellerLocation.fulfilled, (s, a) => {
+        s.sellerLocations[a.payload.listingId] = a.payload.location;
       })
-      .addCase(fetchAllListings.rejected, (state, action) => {
-        state.loading = false;
-        state.error = action.error.message || 'Failed to fetch listings';
+
+      // Marketplace purchase STK push
+      .addCase(initiateMarketplacePurchase.pending, (s, a) => {
+        s.purchasing    = a.meta.arg;
+        s.purchaseError = null;
       })
-      .addCase(fetchMyListings.fulfilled, (state, action) => {
-        state.myListings = action.payload;
+      .addCase(initiateMarketplacePurchase.fulfilled, (s, a) => {
+        s.purchasing = null;
+        s.purchaseResult[a.payload.listingId] =
+          'STK push sent to your phone. Enter your M-Pesa PIN to complete purchase.';
       })
-      .addCase(createListing.fulfilled, (state, action) => {
-        state.myListings.push(action.payload);
-      })
-      .addCase(fetchTransactions.fulfilled, (state, action) => {
-        state.transactions = action.payload;
+      .addCase(initiateMarketplacePurchase.rejected, (s, a) => {
+        s.purchasing = null;
+        const p = a.payload as any;
+        if (p?.listingId) {
+          s.purchaseResult[p.listingId] = p.message;
+        }
       });
   },
 });
 
+export const { clearPurchaseResult, removeListingById } = marketplaceSlice.actions;
 export default marketplaceSlice.reducer;
-export {}
